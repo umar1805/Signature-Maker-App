@@ -1,9 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'firebase_options.dart';
 
-void main() {
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  signatureStore.load();
   runApp(const SignatureMakerApp());
 }
 
@@ -32,25 +38,109 @@ class SignatureMakerApp extends StatelessWidget {
   );
 }
 
-// Data is kept in memory for this frontend demonstration.
+// Signatures are saved in Cloud Firestore.
 class SignatureDesign {
   final List<List<Offset>> strokes;
   final Color color;
   final double thickness;
   final DateTime createdAt;
+  // Optional text fields are used by the Type and Choose a Style features.
+  final String? typedText;
+  final String fontFamily;
+  final bool italic;
   SignatureDesign({
     required this.strokes,
     required this.color,
     required this.thickness,
     DateTime? createdAt,
+    this.typedText,
+    this.fontFamily = 'serif',
+    this.italic = true,
   }) : createdAt = createdAt ?? DateTime.now();
 }
 
 class SignatureStore extends ChangeNotifier {
   final List<SignatureDesign> signatures = [];
+  final Map<SignatureDesign, String> _ids = {};
+
+  Future<CollectionReference<Map<String, dynamic>>> _col() async {
+    final auth = FirebaseAuth.instance;
+    final user = auth.currentUser ?? (await auth.signInAnonymously()).user!;
+    return FirebaseFirestore.instance
+        .collection('users')
+        .doc(user.uid)
+        .collection('signatures');
+  }
+
+  Future<void> load() async {
+    try {
+      final col = await _col();
+      final snap = await col.orderBy('createdAt', descending: true).get();
+      for (final doc in snap.docs) {
+        if (_ids.containsValue(doc.id)) continue;
+        final d = doc.data();
+        final design = SignatureDesign(
+          strokes: (d['strokes'] as List).map((s) {
+            final p = s['p'] as List;
+            return [
+              for (var i = 0; i < p.length; i += 2)
+                Offset((p[i] as num).toDouble(), (p[i + 1] as num).toDouble())
+            ];
+          }).toList(),
+          color: Color(d['color'] as int),
+          thickness: (d['thickness'] as num).toDouble(),
+          createdAt: (d['createdAt'] as Timestamp).toDate(),
+          typedText: d['typedText'] as String?,
+          fontFamily: d['fontFamily'] as String,
+          italic: d['italic'] as bool,
+        );
+        _ids[design] = doc.id;
+        signatures.add(design);
+      }
+      notifyListeners();
+    } catch (e) {
+      debugPrint('LOAD ERROR: $e');
+    }
+  }
+
   void add(SignatureDesign signature) {
     signatures.insert(0, signature);
     notifyListeners();
+    _save(signature);
+  }
+
+  Future<void> _save(SignatureDesign s) async {
+    try {
+      final doc = (await _col()).doc();
+      _ids[s] = doc.id;
+      await doc.set({
+        'strokes': s.strokes
+            .map((st) => {
+          'p': [for (final o in st) ...[o.dx, o.dy]]
+        })
+            .toList(),
+        'color': s.color.toARGB32(),
+        'thickness': s.thickness,
+        'createdAt': Timestamp.fromDate(s.createdAt),
+        'typedText': s.typedText,
+        'fontFamily': s.fontFamily,
+        'italic': s.italic,
+      });
+    } catch (e) {
+      debugPrint('SAVE ERROR: $e');
+    }
+  }
+
+  Future<void> remove(int index) async {
+    final s = signatures.removeAt(index);
+    notifyListeners();
+    final id = _ids.remove(s);
+    if (id == null) return;
+    try {
+      await (await _col()).doc(id).delete();
+    } catch (e) {
+      debugPrint('DELETE ERROR: $e');
+    }
   }
 }
 final signatureStore = SignatureStore();
@@ -329,10 +419,12 @@ class CreateScreen extends StatelessWidget {
           onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const DrawScreen()))),
       const SizedBox(height: 13),
       _Method(icon: Icons.text_fields_rounded, title: 'Type your signature', description: 'Enter your name and choose a script-inspired text style.',
-          tag: 'COMING SOON', color: teal, tint: const Color(0xFFDDF8F5), onTap: () => _coming(context)),
+          tag: 'AVAILABLE', color: teal, tint: const Color(0xFFDDF8F5),
+          onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const TypeSignatureScreen()))),
       const SizedBox(height: 13),
       _Method(icon: Icons.auto_awesome_rounded, title: 'Choose a style', description: 'Explore a collection of signature looks and ideas.',
-          tag: 'COMING SOON', color: const Color(0xFFD97706), tint: const Color(0xFFFFF0D9), onTap: () => _coming(context)),
+          tag: 'AVAILABLE', color: const Color(0xFFD97706), tint: const Color(0xFFFFF0D9),
+          onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ChooseStyleScreen()))),
       const SizedBox(height: 20),
       Container(padding: const EdgeInsets.all(15), decoration: BoxDecoration(color: const Color(0xFFF0FDF9), borderRadius: BorderRadius.circular(17)),
           child: const Row(children: [Icon(Icons.verified_user_outlined, color: teal), SizedBox(width: 10),
@@ -355,6 +447,266 @@ class _Method extends StatelessWidget {
                   const SizedBox(height: 7), Text(tag, style: TextStyle(color: color, fontSize: 8, letterSpacing: 1, fontWeight: FontWeight.w900)),
                 ])), const Icon(Icons.arrow_forward_ios_rounded, color: Color(0xFF94A3B8), size: 15),
               ]))));
+}
+
+
+// EXTRA FEATURE — Type your signature
+class TypeSignatureScreen extends StatefulWidget {
+  const TypeSignatureScreen({super.key});
+  @override
+  State<TypeSignatureScreen> createState() => _TypeSignatureScreenState();
+}
+
+class _TypeSignatureScreenState extends State<TypeSignatureScreen> {
+  final TextEditingController _nameController = TextEditingController();
+  Color _color = navy;
+  String _fontFamily = 'serif';
+  bool _italic = true;
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  void _continue() {
+    final name = _nameController.text.trim();
+    if (name.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please enter your name first.')),
+      );
+      return;
+    }
+    final design = SignatureDesign(
+      strokes: const [], color: _color, thickness: 3.2,
+      typedText: name, fontFamily: _fontFamily, italic: _italic,
+    );
+    Navigator.push(context,
+        MaterialPageRoute(builder: (_) => CustomizeScreen(signature: design)));
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Type your signature',
+        style: TextStyle(fontWeight: FontWeight.w900))),
+    body: SafeArea(child: ListView(
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 25),
+      children: [
+        const ScreenTitle('Turn your name into a signature.',
+            'Enter your name, then choose a look you like.'),
+        const SizedBox(height: 22),
+        _SignatureNameField(controller: _nameController),
+        const SizedBox(height: 20),
+        const Text('Choose lettering style',
+            style: TextStyle(color: navy, fontSize: 14, fontWeight: FontWeight.w900)),
+        const SizedBox(height: 12),
+        _FontChoice(title: 'Classic script', sample: 'Your Name',
+            family: 'serif', italic: true, selected: _fontFamily == 'serif' && _italic,
+            onTap: () => setState(() { _fontFamily = 'serif'; _italic = true; })),
+        const SizedBox(height: 10),
+        _FontChoice(title: 'Modern elegant', sample: 'Your Name',
+            family: 'sans-serif', italic: true, selected: _fontFamily == 'sans-serif' && _italic,
+            onTap: () => setState(() { _fontFamily = 'sans-serif'; _italic = true; })),
+        const SizedBox(height: 10),
+        _FontChoice(title: 'Professional', sample: 'Your Name',
+            family: 'serif', italic: false, selected: _fontFamily == 'serif' && !_italic,
+            onTap: () => setState(() { _fontFamily = 'serif'; _italic = false; })),
+        const SizedBox(height: 20),
+        const Text('Signature color',
+            style: TextStyle(color: navy, fontSize: 13, fontWeight: FontWeight.w900)),
+        const SizedBox(height: 12),
+        _ColorChoices(color: _color, onChanged: (c) => setState(() => _color = c)),
+        const SizedBox(height: 22),
+        PrimaryButton(text: 'Create signature', icon: Icons.arrow_forward_rounded,
+            onTap: _continue),
+      ],
+    )),
+  );
+}
+
+// EXTRA FEATURE — Choose a ready-made signature style
+class ChooseStyleScreen extends StatefulWidget {
+  const ChooseStyleScreen({super.key});
+  @override
+  State<ChooseStyleScreen> createState() => _ChooseStyleScreenState();
+}
+
+class _ChooseStyleScreenState extends State<ChooseStyleScreen> {
+  final TextEditingController _nameController = TextEditingController();
+  int _selected = 0;
+  static const _styles = [
+    ('Elegant', 'serif', true, Color(0xFF172554)),
+    ('Minimal', 'sans-serif', false, Color(0xFF2563EB)),
+    ('Classic', 'serif', false, Color(0xFF0F766E)),
+    ('Modern', 'sans-serif', true, Color(0xFF7C3AED)),
+  ];
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  void _useStyle() {
+    final name = _nameController.text.trim();
+    if (name.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Enter your name to apply this style.')),
+      );
+      return;
+    }
+    final style = _styles[_selected];
+    final design = SignatureDesign(
+      strokes: const [], color: style.$4, thickness: 3.2,
+      typedText: name, fontFamily: style.$2, italic: style.$3,
+    );
+    Navigator.push(context,
+        MaterialPageRoute(builder: (_) => CustomizeScreen(signature: design)));
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Choose a style',
+        style: TextStyle(fontWeight: FontWeight.w900))),
+    body: SafeArea(child: ListView(
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 25),
+      children: [
+        const ScreenTitle('Find your signature style.',
+            'Choose a design, enter your name and make it yours.'),
+        const SizedBox(height: 18),
+        _SignatureNameField(controller: _nameController,
+            onChanged: (_) => setState(() {})),
+        const SizedBox(height: 18),
+        ...List.generate(_styles.length, (i) {
+          final style = _styles[i];
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 11),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(19),
+              onTap: () => setState(() => _selected = i),
+              child: Container(
+                padding: const EdgeInsets.all(15),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(19),
+                  border: Border.all(
+                    color: _selected == i ? violet : const Color(0xFFE7EBF3),
+                    width: _selected == i ? 2 : 1,
+                  ),
+                ),
+                child: Row(children: [
+                  Expanded(child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(style.$1, style: const TextStyle(
+                          color: navy, fontWeight: FontWeight.w800, fontSize: 12)),
+                      const SizedBox(height: 8),
+                      Text(
+                        _nameController.text.trim().isEmpty
+                            ? 'Your Name' : _nameController.text.trim(),
+                        maxLines: 1, overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: style.$4, fontSize: 27,
+                            fontFamily: style.$2,
+                            fontStyle: style.$3 ? FontStyle.italic : FontStyle.normal,
+                            fontWeight: FontWeight.w600),
+                      ),
+                    ],
+                  )),
+                  const SizedBox(width: 8),
+                  Icon(_selected == i ? Icons.check_circle_rounded
+                      : Icons.radio_button_unchecked_rounded,
+                      color: _selected == i ? violet : const Color(0xFFCBD5E1)),
+                ]),
+              ),
+            ),
+          );
+        }),
+        const SizedBox(height: 8),
+        PrimaryButton(text: 'Use this style', icon: Icons.arrow_forward_rounded,
+            onTap: _useStyle),
+      ],
+    )),
+  );
+}
+
+class _SignatureNameField extends StatelessWidget {
+  final TextEditingController controller;
+  final ValueChanged<String>? onChanged;
+  const _SignatureNameField({required this.controller, this.onChanged});
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 5),
+    decoration: BoxDecoration(color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE2E8F0))),
+    child: TextField(
+      controller: controller,
+      textCapitalization: TextCapitalization.words,
+      decoration: const InputDecoration(
+        border: InputBorder.none, labelText: 'Your name',
+        hintText: 'Enter your full name',
+        prefixIcon: Icon(Icons.person_outline_rounded, color: violet),
+      ),
+      onChanged: onChanged,
+    ),
+  );
+}
+
+class _FontChoice extends StatelessWidget {
+  final String title, sample, family;
+  final bool italic, selected;
+  final VoidCallback onTap;
+  const _FontChoice({required this.title, required this.sample,
+    required this.family, required this.italic, required this.selected,
+    required this.onTap});
+  @override
+  Widget build(BuildContext context) => InkWell(
+    onTap: onTap, borderRadius: BorderRadius.circular(16),
+    child: Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(color: Colors.white,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: selected ? violet : const Color(0xFFE7EBF3),
+              width: selected ? 2 : 1)),
+      child: Row(children: [
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: const TextStyle(color: navy,
+                  fontSize: 11, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 5),
+              Text(sample, style: TextStyle(color: navy, fontSize: 23,
+                  fontFamily: family,
+                  fontStyle: italic ? FontStyle.italic : FontStyle.normal)),
+            ])),
+        Icon(selected ? Icons.check_circle_rounded
+            : Icons.radio_button_unchecked_rounded,
+            color: selected ? violet : const Color(0xFFCBD5E1)),
+      ]),
+    ),
+  );
+}
+
+class _ColorChoices extends StatelessWidget {
+  final Color color;
+  final ValueChanged<Color> onChanged;
+  const _ColorChoices({required this.color, required this.onChanged});
+  @override
+  Widget build(BuildContext context) {
+    const colors = [navy, Color(0xFF2563EB), teal,
+      Color(0xFFDC2626), Color(0xFF111827), Color(0xFF7C3AED)];
+    return Row(children: colors.map((c) => GestureDetector(
+      onTap: () => onChanged(c),
+      child: Container(
+        width: 34, height: 34, margin: const EdgeInsets.only(right: 10),
+        decoration: BoxDecoration(color: c, shape: BoxShape.circle,
+            border: Border.all(color: color == c ? violet : Colors.transparent,
+                width: 3)),
+        child: color == c
+            ? const Icon(Icons.check_rounded, color: Colors.white, size: 16)
+            : null,
+      ),
+    )).toList());
+  }
 }
 
 // SCREEN 5 — Draw
@@ -450,25 +802,86 @@ class _Dot extends StatelessWidget {
 }
 
 class SignaturePainter extends CustomPainter {
-  final List<List<Offset>> strokes; final List<Offset> active; final Color color; final double thickness;
-  SignaturePainter({required this.strokes, required this.active, required this.color, required this.thickness});
+  final List<List<Offset>> strokes;
+  final List<Offset> active;
+  final Color color;
+  final double thickness;
+  final String? typedText;
+  final String fontFamily;
+  final bool italic;
+
+  SignaturePainter({
+    required this.strokes,
+    required this.active,
+    required this.color,
+    required this.thickness,
+    this.typedText,
+    this.fontFamily = 'serif',
+    this.italic = true,
+  });
+
   @override
   void paint(Canvas canvas, Size size) {
     final dots = Paint()..color = const Color(0xFFF1F5F9);
     for (double x = 20; x < size.width; x += 28) {
-      for (double y = 18; y < size.height; y += 28) { canvas.drawCircle(Offset(x, y), .65, dots); }
+      for (double y = 18; y < size.height; y += 28) {
+        canvas.drawCircle(Offset(x, y), .65, dots);
+      }
     }
-    final pen = Paint()..color = color..strokeWidth = thickness..strokeCap = StrokeCap.round..strokeJoin = StrokeJoin.round..style = PaintingStyle.stroke;
+
+    if (typedText != null && typedText!.trim().isNotEmpty) {
+      final textPainter = TextPainter(
+        text: TextSpan(
+          text: typedText,
+          style: TextStyle(
+            color: color,
+            fontSize: (size.width * .085).clamp(23.0, 43.0),
+            fontFamily: fontFamily,
+            fontStyle: italic ? FontStyle.italic : FontStyle.normal,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        textAlign: TextAlign.center,
+        maxLines: 1,
+        ellipsis: '…',
+      )..layout(maxWidth: size.width - 28);
+      textPainter.paint(
+        canvas,
+        Offset((size.width - textPainter.width) / 2,
+            (size.height - textPainter.height) / 2 - 5),
+      );
+    }
+
+    final pen = Paint()
+      ..color = color
+      ..strokeWidth = thickness
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..style = PaintingStyle.stroke;
     for (final stroke in [...strokes, if (active.isNotEmpty) active]) {
       if (stroke.isEmpty) continue;
-      if (stroke.length == 1) { canvas.drawCircle(stroke.first, thickness / 2, Paint()..color = color); continue; }
+      if (stroke.length == 1) {
+        canvas.drawCircle(stroke.first, thickness / 2, Paint()..color = color);
+        continue;
+      }
       final path = Path()..moveTo(stroke.first.dx, stroke.first.dy);
-      for (final point in stroke.skip(1)) { path.lineTo(point.dx, point.dy); }
+      for (final point in stroke.skip(1)) {
+        path.lineTo(point.dx, point.dy);
+      }
       canvas.drawPath(path, pen);
     }
   }
+
   @override
-  bool shouldRepaint(covariant SignaturePainter old) => old.strokes != strokes || old.active != active || old.color != color || old.thickness != thickness;
+  bool shouldRepaint(covariant SignaturePainter old) =>
+      old.strokes != strokes ||
+          old.active != active ||
+          old.color != color ||
+          old.thickness != thickness ||
+          old.typedText != typedText ||
+          old.fontFamily != fontFamily ||
+          old.italic != italic;
 }
 
 // SCREEN 6 — Customize
@@ -483,7 +896,11 @@ class _CustomizeScreenState extends State<CustomizeScreen> {
   bool transparent = false;
   @override
   void initState() { super.initState(); color = widget.signature.color; thickness = widget.signature.thickness; }
-  SignatureDesign get updated => SignatureDesign(strokes: widget.signature.strokes, color: color, thickness: thickness, createdAt: widget.signature.createdAt);
+  SignatureDesign get updated => SignatureDesign(
+    strokes: widget.signature.strokes, color: color, thickness: thickness,
+    createdAt: widget.signature.createdAt, typedText: widget.signature.typedText,
+    fontFamily: widget.signature.fontFamily, italic: widget.signature.italic,
+  );
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('Customize signature', style: TextStyle(fontWeight: FontWeight.w900))),
@@ -495,7 +912,8 @@ class _CustomizeScreenState extends State<CustomizeScreen> {
             color: transparent ? const Color(0xFFF1F5F9) : Colors.white, borderRadius: BorderRadius.circular(22),
             border: Border.all(color: const Color(0xFFE0E6F0))),
             child: ClipRRect(borderRadius: BorderRadius.circular(22), child: CustomPaint(
-              painter: SignaturePainter(strokes: widget.signature.strokes, active: const [], color: color, thickness: thickness),
+              painter: SignaturePainter(strokes: widget.signature.strokes, active: const [], color: color, thickness: thickness,
+                  typedText: widget.signature.typedText, fontFamily: widget.signature.fontFamily, italic: widget.signature.italic),
               child: Center(child: Text('LIVE PREVIEW', style: TextStyle(color: navy.withValues(alpha: .22), fontSize: 9, letterSpacing: 2, fontWeight: FontWeight.w800))),
             )))),
         const SizedBox(height: 17),
@@ -542,7 +960,8 @@ class PreviewScreen extends StatelessWidget {
             decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(24), border: Border.all(color: const Color(0xFFE0E6F0)),
                 boxShadow: [BoxShadow(color: navy.withValues(alpha: .04), blurRadius: 20, offset: const Offset(0, 8))]),
             child: ClipRRect(borderRadius: BorderRadius.circular(24), child: CustomPaint(
-              painter: SignaturePainter(strokes: signature.strokes, active: const [], color: signature.color, thickness: signature.thickness),
+              painter: SignaturePainter(strokes: signature.strokes, active: const [], color: signature.color, thickness: signature.thickness,
+                  typedText: signature.typedText, fontFamily: signature.fontFamily, italic: signature.italic),
               child: const Center(child: Text('YOUR SIGNATURE', style: TextStyle(color: Color(0x3394A3B8), fontSize: 10, letterSpacing: 3, fontWeight: FontWeight.w800))),
             ))))),
         const SizedBox(height: 18),
@@ -583,7 +1002,7 @@ class _MySignaturesScreenState extends State<MySignaturesScreen> {
   void dispose() { signatureStore.removeListener(_refresh); super.dispose(); }
   void _refresh() { if (mounted) setState(() {}); }
   void _delete(int index) {
-    setState(() => signatureStore.signatures.removeAt(index));
+    signatureStore.remove(index);
     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Signature removed.')));
   }
   @override
@@ -624,7 +1043,10 @@ class _SavedCard extends StatelessWidget {
     child: Column(children: [
       GestureDetector(onTap: onTap, child: Container(height: 100, width: double.infinity,
           decoration: BoxDecoration(color: const Color(0xFFFBFCFF), borderRadius: BorderRadius.circular(13)),
-          child: CustomPaint(painter: SignaturePainter(strokes: signature.strokes, active: const [], color: signature.color, thickness: signature.thickness)))),
+          child: CustomPaint(painter: SignaturePainter(
+              strokes: signature.strokes, active: const [], color: signature.color,
+              thickness: signature.thickness, typedText: signature.typedText,
+              fontFamily: signature.fontFamily, italic: signature.italic)))),
       const SizedBox(height: 10),
       Row(children: [
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [

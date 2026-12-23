@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "358120643396",
+    "project_id": "signaturemakerapp",
+    "storage_bucket": "signaturemakerapp.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:358120643396:android:851496ccc6c7c472c35511",
+        "android_client_info": {
+          "package_name": "com.example.signaturemakerapp"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDELxv6DN8ODv-IdT4ww0nJmd84rg7Rtuk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
